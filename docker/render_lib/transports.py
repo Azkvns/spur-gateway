@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from render_lib.subscription import normalize_extra_json, query_first
+from .subscription import normalize_extra_json, query_first
 
 XHTTP_EXTRA_KEY_MAP = {
     "scMaxEachPostBytes": "sc_max_each_post_bytes",

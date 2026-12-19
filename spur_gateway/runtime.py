@@ -16,12 +16,13 @@ import time
 import urllib.request
 
 from .health import tunnel_health
+from .policy import Policy, Clash
+from .security import private_directory
+from .processes import CoreProcess
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "docker"))
-
-from render_lib.singbox import ListenPorts, render_config
-from render_lib.subscription import decode_subscription
-from render_lib.vless import parse_links
+from docker.render_lib.singbox import ListenPorts, render_config
+from docker.render_lib.subscription import decode_subscription
+from docker.render_lib.vless import parse_links
 
 
 def data_directory():
@@ -87,12 +88,13 @@ def check_ports(ports):
 
 class Runtime:
     def __init__(self, directory, binary, settings):
-        self.directory = Path(directory)
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory = private_directory(directory, service=bool(settings.get("SPUR_SERVICE")))
         self.binary = str(Path(shutil.which(binary) or binary).resolve())
         self.settings = settings
         self.stop = threading.Event()
         self.child = None
+        self.reload = threading.Event()
+        self.policy = None
         self.log = logging.Logger('spur.runtime')
         self.handler = RotatingFileHandler(self.directory / 'runtime.log', maxBytes=2**20, backupCount=3)
         self.log.addHandler(self.handler)
@@ -100,6 +102,8 @@ class Runtime:
 
     def prepare(self):
         ports = ListenPorts(int(self.settings.get('SOCKS_PORT', 1090)), int(self.settings.get('HTTP_PORT', 8128)))
+        if len({ports.socks, ports.http, 9090}) != 3 or any(not 1 <= port <= 65535 for port in (ports.socks, ports.http)):
+            raise ValueError('Proxy ports must be distinct and in 1..65535')
         mock = str(self.settings.get('SPUR_MOCK', '0')) == '1'
         outbounds = []
         if not mock:
@@ -118,12 +122,16 @@ class Runtime:
         config = render_config(outbounds, ports=ports, mock=mock)
         for inbound in config['inbounds']:
             inbound['listen'] = '127.0.0.1'
+        for inbound in config['inbounds']:
+            inbound['listen'] = self.settings.get('SPUR_LISTEN', '127.0.0.1')
         if 'experimental' in config:
-            config['experimental']['clash_api']['secret'] = secrets.token_urlsafe(32)
+            self.clash_secret = getattr(self, 'clash_secret', secrets.token_urlsafe(32))
+            config['experimental']['clash_api']['secret'] = self.clash_secret
+            self.policy = Policy(self.directory, self.settings, Clash(self.clash_secret))
         candidate = self.directory / 'candidate.json'
         atomic_json(candidate, config)
         try:
-            subprocess.run([self.binary, 'check', '-c', str(candidate)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            subprocess.run([self.binary, 'check', '-c', str(candidate)], **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
             os.replace(candidate, self.directory / 'config.json')
         finally:
             candidate.unlink(missing_ok=True)
@@ -145,19 +153,51 @@ class Runtime:
     def _run_locked(self):
         try:
             ports = self.prepare()
+            refreshed = forced_refresh = time.monotonic()
             delay = 1
             while not self.stop.is_set():
                 try:
                     check_ports([ports.socks, ports.http, 9090])
-                    self.child = subprocess.Popen([self.binary, 'run', '-c', str(self.directory / 'config.json')], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    self.child = CoreProcess([self.binary, 'run', '-c', str(self.directory / 'config.json')])
                     deadline = time.monotonic() + 15
                     next_probe = 0
                     healthy, latency = False, None
+                    bootstrapped = False
                     while not self.stop.wait(.2):
                         alive = self.child.poll() is None
                         ready = alive and self.ready(ports)
                         if ready and time.monotonic() >= next_probe:
+                            if self.policy and not bootstrapped:
+                                try:
+                                    self.policy.bootstrap()
+                                    bootstrapped = True
+                                except (OSError, ValueError):
+                                    pass
                             healthy, latency = tunnel_health(self.settings, ports.http)
+                            if self.policy:
+                                try:
+                                    self.policy.tick(healthy)
+                                except (OSError, ValueError):
+                                    self.log.warning('Selector temporarily unavailable')
+                            now = time.monotonic()
+                            refresh_due = now - refreshed >= float(self.settings.get('SPUR_SUB_REFRESH_INTERVAL', 86400))
+                            force_due = not healthy and now - forced_refresh >= float(self.settings.get('SPUR_SUB_REFRESH_FAIL_COOLDOWN', 900))
+                            if self.reload.is_set() or refresh_due or force_due:
+                                refreshed = now
+                                if force_due:
+                                    forced_refresh = now
+                                explicit = self.reload.is_set()
+                                self.reload.clear()
+                                previous = (self.directory / 'config.json').read_bytes()
+                                try:
+                                    if explicit and (self.directory / 'settings.json').exists():
+                                        self.settings.update(json.loads((self.directory / 'settings.json').read_text(encoding='utf-8')))
+                                    updated_ports = self.prepare()
+                                    if previous != (self.directory / 'config.json').read_bytes():
+                                        ports = updated_ports
+                                        break
+                                except (OSError, ValueError, subprocess.SubprocessError):
+                                    self.log.warning('Subscription refresh failed; retaining configuration')
                             next_probe = time.monotonic() + float(self.settings.get('SPUR_PROBE_INTERVAL', 30))
                         alive = self.child.poll() is None
                         ready = ready and alive
@@ -165,7 +205,9 @@ class Runtime:
                         atomic_json(self.directory / 'status.json', {
                             'state': state, 'pid': self.child.pid,
                             'process_alive': alive, 'inbounds_ready': ready,
-                            'tunnel_healthy': ready and healthy, 'probe_latency_ms': latency})
+                            'tunnel_healthy': ready and healthy, 'probe_latency_ms': latency,
+                            'server': self.policy.server if self.policy else '',
+                            'server_latency_ms': self.policy.latency if self.policy else None})
                         if ready:
                             delay = 1
                         if not alive or (not ready and time.monotonic() > deadline):

@@ -86,7 +86,7 @@ class NativeTests(unittest.TestCase):
                     runtime.stop.set()
                 return child
 
-            with patch.object(runtime, 'prepare', return_value=ListenPorts()), patch('spur_gateway.runtime.check_ports'), patch('spur_gateway.runtime.subprocess.Popen', side_effect=spawn):
+            with patch.object(runtime, 'prepare', return_value=ListenPorts()), patch('spur_gateway.runtime.check_ports'), patch('spur_gateway.runtime.CoreProcess', side_effect=spawn):
                 runtime.run()
             self.assertEqual(len(starts), 2)
             self.assertEqual(json.loads((Path(root) / 'status.json').read_text())['state'], 'disconnected')
@@ -138,7 +138,7 @@ class HealthTests(unittest.TestCase):
                 states.append(value)
                 runtime.stop.set()
 
-            with patch.object(runtime, 'prepare', return_value=ListenPorts()), patch.object(runtime, 'ready', return_value=True), patch('spur_gateway.runtime.check_ports'), patch('spur_gateway.runtime.subprocess.Popen', return_value=child), patch('spur_gateway.runtime.tunnel_health', return_value=(False, 50)), patch('spur_gateway.runtime.atomic_json', side_effect=record):
+            with patch.object(runtime, 'prepare', return_value=ListenPorts()), patch.object(runtime, 'ready', return_value=True), patch('spur_gateway.runtime.check_ports'), patch('spur_gateway.runtime.CoreProcess', return_value=child), patch('spur_gateway.runtime.tunnel_health', return_value=(False, 50)), patch('spur_gateway.runtime.atomic_json', side_effect=record):
                 runtime.run()
             self.assertEqual(states[0]['state'], 'degraded')
             self.assertTrue(states[0]['process_alive'])
@@ -164,7 +164,7 @@ class HealthTests(unittest.TestCase):
                 if len(attempts) == 1:
                     raise OSError('port occupied')
                 return spawn()
-            with patch.object(runtime, 'prepare', return_value=ListenPorts()), patch('spur_gateway.runtime.check_ports'), patch('spur_gateway.runtime.subprocess.Popen', side_effect=retry):
+            with patch.object(runtime, 'prepare', return_value=ListenPorts()), patch('spur_gateway.runtime.check_ports'), patch('spur_gateway.runtime.CoreProcess', side_effect=retry):
                 runtime.run()
             self.assertEqual(len(attempts), 2)
 
