@@ -50,12 +50,30 @@ from the file take precedence. `--data-dir` overrides the directory. Windows use
 the parent ACL; use only a private user directory. Unix-created JSON files use
 mode 0600. The native ports are loopback-only, including Clash on port 9090.
 
-`connected` currently means the child is alive and both inbound sockets accept
-connections. It does **not** certify tunnel health or change the Windows proxy.
-The supervisor discards core output to avoid accidentally recording credentials;
-`runtime.log` records supervisor restart events with rotation. Use `_serve` in the
-foreground for startup diagnostics. `doctor` checks default ports only. A timeout
-from `up` can leave a retrying supervisor; use `status` and `down`.
+`status` reports `process_alive`, `inbounds_ready`, and `tunnel_healthy`
+separately. `connected` requires HTTPS probes through the local HTTP CONNECT
+endpoint: the primary URL and at least one secondary URL must succeed. Probes
+use the Docker defaults (`SPUR_PROBE_PRIMARY`, `SPUR_PROBE_SECONDARY`,
+`SPUR_HEALTH_TIMEOUT`) and repeat every `SPUR_PROBE_INTERVAL` seconds (default
+30). A ready inbound with failed probes is `degraded`. `probe_latency_ms` is the
+combined probe duration, not a server RTT. Mock mode also requires working
+external connectivity to report connected. Health failures currently report
+status; automatic failover and restart on repeated tunnel failures remain pending.
+
+The supervisor retries transient spawn failures and occupied ports, and discards
+core output to avoid accidentally recording credentials. `runtime.log` records
+restart events with rotation. Use `_serve` for foreground startup diagnostics;
+`doctor` checks default ports only. A timed-out `up` requests a graceful stop of
+its own daemon and waits for child cleanup. SIGTERM/SIGINT also request cleanup.
+Forced termination of the supervisor can still leave the core running; OS-level
+child lifetime management remains required before distribution.
+
+`exec` requires ready inbound proxies, provides upper/lowercase HTTP CONNECT,
+SOCKS5 and NO_PROXY variables, and removes `SPUR_*` configuration variables
+from the command environment. Unix git/SSH integrations retain the existing
+netcat ProxyCommand behavior; a Windows SSH connector remains pending.
+Frozen CLI entry points use the executable directly instead of `-m` invocation;
+this launch helper is unit tested but no frozen artifact is built yet.
 
 ## Validation and release boundary
 

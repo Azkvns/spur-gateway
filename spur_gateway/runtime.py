@@ -15,6 +15,8 @@ import threading
 import time
 import urllib.request
 
+from .health import tunnel_health
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "docker"))
 
 from render_lib.singbox import ListenPorts, render_config
@@ -98,7 +100,6 @@ class Runtime:
 
     def prepare(self):
         ports = ListenPorts(int(self.settings.get('SOCKS_PORT', 1090)), int(self.settings.get('HTTP_PORT', 8128)))
-        check_ports([ports.socks, ports.http, 9090])
         mock = str(self.settings.get('SPUR_MOCK', '0')) == '1'
         outbounds = []
         if not mock:
@@ -146,22 +147,43 @@ class Runtime:
             ports = self.prepare()
             delay = 1
             while not self.stop.is_set():
-                check_ports([ports.socks, ports.http, 9090])
-                self.child = subprocess.Popen([self.binary, 'run', '-c', str(self.directory / 'config.json')], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                deadline = time.monotonic() + 15
-                while not self.stop.wait(.2):
-                    ready = self.ready(ports)
-                    atomic_json(self.directory / 'status.json', {'state': 'connected' if ready else 'connecting', 'pid': self.child.pid})
-                    if self.child.poll() is not None or (not ready and time.monotonic() > deadline):
-                        break
-                self.terminate()
+                try:
+                    check_ports([ports.socks, ports.http, 9090])
+                    self.child = subprocess.Popen([self.binary, 'run', '-c', str(self.directory / 'config.json')], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    deadline = time.monotonic() + 15
+                    next_probe = 0
+                    healthy, latency = False, None
+                    while not self.stop.wait(.2):
+                        alive = self.child.poll() is None
+                        ready = alive and self.ready(ports)
+                        if ready and time.monotonic() >= next_probe:
+                            healthy, latency = tunnel_health(self.settings, ports.http)
+                            next_probe = time.monotonic() + float(self.settings.get('SPUR_PROBE_INTERVAL', 30))
+                        alive = self.child.poll() is None
+                        ready = ready and alive
+                        state = 'connected' if ready and healthy else ('degraded' if ready else 'connecting')
+                        atomic_json(self.directory / 'status.json', {
+                            'state': state, 'pid': self.child.pid,
+                            'process_alive': alive, 'inbounds_ready': ready,
+                            'tunnel_healthy': ready and healthy, 'probe_latency_ms': latency})
+                        if ready:
+                            delay = 1
+                        if not alive or (not ready and time.monotonic() > deadline):
+                            break
+                except OSError:
+                    self.log.warning('Core unavailable; retrying')
+                    atomic_json(self.directory / 'status.json', {
+                        'state': 'reconnecting', 'process_alive': False,
+                        'inbounds_ready': False, 'tunnel_healthy': False})
+                finally:
+                    self.terminate()
                 if not self.stop.is_set():
                     self.log.warning('Core exited or failed readiness; retrying')
                     self.stop.wait(delay)
                     delay = min(delay * 2, 60)
         finally:
             self.terminate()
-            atomic_json(self.directory / 'status.json', {'state': 'disconnected'})
+            atomic_json(self.directory / 'status.json', {'state': 'disconnected', 'process_alive': False, 'inbounds_ready': False, 'tunnel_healthy': False})
             self.log.removeHandler(self.handler)
             self.handler.close()
 
@@ -173,3 +195,4 @@ class Runtime:
             except subprocess.TimeoutExpired:
                 self.child.kill()
                 self.child.wait()
+        self.child = None

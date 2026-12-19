@@ -7,9 +7,11 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import signal
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .commands import invocation, command_environment, ssh_environment
 from .runtime import Runtime, atomic_json, data_directory, InstanceLock
 
 
@@ -29,6 +31,8 @@ def serve(directory, binary):
     if settings_file.exists():
         settings.update(json.loads(settings_file.read_text()))
     runtime = Runtime(directory, binary, settings)
+    for name in ('SIGTERM', 'SIGINT'):
+        signal.signal(getattr(signal, name), lambda *_: runtime.stop.set())
     token = secrets.token_urlsafe(32)
 
     class Handler(BaseHTTPRequestHandler):
@@ -58,7 +62,8 @@ def serve(directory, binary):
     # Separate daemon lock covers startup and control endpoint publication too.
     with InstanceLock(directory / 'daemon.lock'):
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        atomic_json(directory / 'control.json', {'port': server.server_port, 'token': token})
+        atomic_json(directory / 'status.json', {'state': 'connecting', 'process_alive': False, 'inbounds_ready': False, 'tunnel_healthy': False})
+        atomic_json(directory / 'control.json', {'port': server.server_port, 'token': token, 'pid': os.getpid()})
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -100,7 +105,7 @@ def main(argv=None):
             except (OSError, ValueError):
                 pass
             flags = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
-            process = subprocess.Popen([sys.executable, '-m', 'spur_gateway', '--data-dir', str(directory), '--binary', args.binary, '_serve'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+            process = subprocess.Popen(invocation() + ['--data-dir', str(directory), '--binary', args.binary, '_serve'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
             for _ in range(200):
                 if process.poll() is not None:
                     raise RuntimeError('Gateway startup failed; run _serve for diagnostics')
@@ -112,7 +117,13 @@ def main(argv=None):
                 except (OSError, ValueError):
                     pass
                 time.sleep(.1)
-            raise RuntimeError('Readiness timeout; inspect status and runtime.log')
+            # Only stop the daemon we just spawned. Its signal handler reaps the core.
+            info = json.loads((directory / 'control.json').read_text())
+            if info.get('pid') != process.pid:
+                raise RuntimeError('Startup ownership changed; refusing to stop another daemon')
+            request(directory, 'stop')
+            process.wait(timeout=60)
+            raise RuntimeError('Readiness timeout; startup stopped; inspect runtime.log')
         elif args.command == 'logs':
             print((directory / 'runtime.log').read_text())
         elif args.command == 'doctor':
@@ -123,12 +134,13 @@ def main(argv=None):
             if not args.arguments:
                 parser.error('exec requires a command')
             settings = json.loads((directory / 'settings.json').read_text()) if (directory / 'settings.json').exists() else {}
-            port = int(settings.get('HTTP_PORT', os.environ.get('HTTP_PORT', 8128)))
-            env = dict(os.environ)
-            for key in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY'):
-                env[key] = 'http://127.0.0.1:%d' % port
+            state = request(directory, 'status')
+            if not state.get('inbounds_ready'):
+                raise RuntimeError('Gateway inbound proxies are not ready; run up first')
+            env = command_environment(settings)
+            ssh_environment(env, Path(args.arguments[0]).stem, int(settings.get('SOCKS_PORT', os.environ.get('SOCKS_PORT', 1090))))
             return subprocess.call(args.arguments, env=env)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0
