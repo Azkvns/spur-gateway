@@ -1,0 +1,175 @@
+"""Portable process supervisor. No process discovery or shell commands."""
+from __future__ import annotations
+
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import secrets
+import socket
+import shutil
+import sys
+import subprocess
+import threading
+import time
+import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "docker"))
+
+from render_lib.singbox import ListenPorts, render_config
+from render_lib.subscription import decode_subscription
+from render_lib.vless import parse_links
+
+
+def data_directory():
+    if os.name == 'nt':
+        return Path(os.environ['LOCALAPPDATA']) / 'Spur Gateway'
+    return Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'spur-gateway'
+
+
+def atomic_json(path, value):
+    temporary = path.with_name(path.name + '.' + secrets.token_hex(8))
+    try:
+        with open(temporary, 'x', encoding='utf-8') as stream:
+            if os.name != 'nt':
+                os.chmod(temporary, 0o600)
+            json.dump(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class InstanceLock:
+    def __init__(self, path):
+        self.path = path
+        self.stream = None
+
+    def __enter__(self):
+        self.stream = open(self.path, 'a+b')
+        try:
+            if self.path.stat().st_size == 0:
+                self.stream.write(b'0')
+                self.stream.flush()
+            self.stream.seek(0)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.stream.close()
+            raise RuntimeError('Gateway already running') from None
+        return self
+
+    def __exit__(self, *args):
+        self.stream.close()
+
+
+def check_ports(ports):
+    if len(set(ports)) != len(ports) or any(not 1 <= p <= 65535 for p in ports):
+        raise ValueError('Ports must be distinct and in 1..65535')
+    sockets = []
+    try:
+        for port in ports:
+            sock = socket.socket()
+            sockets.append(sock)
+            sock.bind(('127.0.0.1', port))
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
+class Runtime:
+    def __init__(self, directory, binary, settings):
+        self.directory = Path(directory)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.binary = str(Path(shutil.which(binary) or binary).resolve())
+        self.settings = settings
+        self.stop = threading.Event()
+        self.child = None
+        self.log = logging.Logger('spur.runtime')
+        self.handler = RotatingFileHandler(self.directory / 'runtime.log', maxBytes=2**20, backupCount=3)
+        self.log.addHandler(self.handler)
+        self.log.setLevel(logging.INFO)
+
+    def prepare(self):
+        ports = ListenPorts(int(self.settings.get('SOCKS_PORT', 1090)), int(self.settings.get('HTTP_PORT', 8128)))
+        check_ports([ports.socks, ports.http, 9090])
+        mock = str(self.settings.get('SPUR_MOCK', '0')) == '1'
+        outbounds = []
+        if not mock:
+            url = self.settings.get('SPUR_SUB_URL', '')
+            if not url.startswith('https://'):
+                raise ValueError('An HTTPS subscription URL is required')
+            # Never inherit the system proxy: it can point back at this gateway.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=30) as response:
+                body = response.read(8 * 1024 * 1024 + 1)
+            if len(body) > 8 * 1024 * 1024:
+                raise ValueError('Subscription exceeds size limit')
+            outbounds = parse_links(decode_subscription(body.decode()))
+            if not outbounds:
+                raise ValueError('Subscription contains no supported servers')
+        config = render_config(outbounds, ports=ports, mock=mock)
+        for inbound in config['inbounds']:
+            inbound['listen'] = '127.0.0.1'
+        if 'experimental' in config:
+            config['experimental']['clash_api']['secret'] = secrets.token_urlsafe(32)
+        candidate = self.directory / 'candidate.json'
+        atomic_json(candidate, config)
+        try:
+            subprocess.run([self.binary, 'check', '-c', str(candidate)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            os.replace(candidate, self.directory / 'config.json')
+        finally:
+            candidate.unlink(missing_ok=True)
+        return ports
+
+    def ready(self, ports):
+        for port in (ports.socks, ports.http):
+            try:
+                with socket.create_connection(('127.0.0.1', port), timeout=.2):
+                    pass
+            except OSError:
+                return False
+        return self.child.poll() is None
+
+    def run(self):
+        with InstanceLock(self.directory / 'runtime.lock'):
+            self._run_locked()
+
+    def _run_locked(self):
+        try:
+            ports = self.prepare()
+            delay = 1
+            while not self.stop.is_set():
+                check_ports([ports.socks, ports.http, 9090])
+                self.child = subprocess.Popen([self.binary, 'run', '-c', str(self.directory / 'config.json')], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                deadline = time.monotonic() + 15
+                while not self.stop.wait(.2):
+                    ready = self.ready(ports)
+                    atomic_json(self.directory / 'status.json', {'state': 'connected' if ready else 'connecting', 'pid': self.child.pid})
+                    if self.child.poll() is not None or (not ready and time.monotonic() > deadline):
+                        break
+                self.terminate()
+                if not self.stop.is_set():
+                    self.log.warning('Core exited or failed readiness; retrying')
+                    self.stop.wait(delay)
+                    delay = min(delay * 2, 60)
+        finally:
+            self.terminate()
+            atomic_json(self.directory / 'status.json', {'state': 'disconnected'})
+            self.log.removeHandler(self.handler)
+            self.handler.close()
+
+    def terminate(self):
+        if self.child is not None and self.child.poll() is None:
+            self.child.terminate()
+            try:
+                self.child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait()
