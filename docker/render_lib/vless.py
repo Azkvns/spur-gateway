@@ -6,8 +6,8 @@ import re
 import sys
 from urllib.parse import unquote, urlparse
 
-from render_lib.subscription import parse_query, query_first
-from render_lib.transports import build_transport, tls_settings
+from .subscription import parse_query, query_first
+from .transports import build_transport, tls_settings
 
 RESERVED_TAGS = frozenset({"proxy", "direct", "block", "in", "dns-out"})
 UNSAFE_TAG_CHARS = re.compile(r"[^A-Za-z0-9._-]+")

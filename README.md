@@ -113,3 +113,7 @@ Chrome:
 ## License
 
 MIT. Third-party notices: [NOTICE](NOTICE) (sing-box-extended is GPL-3.0+).
+
+Native Windows support is under development. The [migration status and developer
+runtime instructions](docs/native.md) describe what is implemented and what remains
+before a Windows installer can be released.
